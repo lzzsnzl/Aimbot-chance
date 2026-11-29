@@ -1,0 +1,398 @@
+local env = (getgenv and getgenv()) or _G
+if env.__ShootAimCleanup then pcall(env.__ShootAimCleanup) end
+
+env.ShootAimHelper = true
+env.ShootAimMethod = "HumanoidRoot Lock"
+env.SnapDelayTime = 0.85
+env.SnapHoldTime = 0.45
+env.Mode360 = false
+env.OneshotIndicator = true
+env.OneshotRange = 90
+env.OneshotMaxHeightDiff = 4.0
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+local CHANCE_ATTRS = { "Character", "Survivor", "EquippedSurvivor", "CharacterName", "Class" }
+local COL_GREEN, COL_YELLOW = Color3.fromRGB(65, 235, 110), Color3.fromRGB(245, 200, 45)
+local COL_BG_OFF, COL_BG_ON = Color3.fromRGB(28, 30, 36), Color3.fromRGB(165, 42, 42)
+local COL_ST_OFF, COL_ST_ON = Color3.fromRGB(75, 80, 95), Color3.fromRGB(235, 90, 90)
+local ROT_Z90 = CFrame.Angles(0, 0, math.rad(90))
+
+local conns, loopConns, aimGunAnims = {}, {}, {}
+local tracker = { target = nil, vel = Vector3.zero, coherence = 1, predPos = Vector3.zero, valid = false }
+local isSnapping, isActiveChance, lastRoleCheck = false, false, 0
+
+local function clearConns(tbl)
+	for i = #tbl, 1, -1 do
+		local c = tbl[i]
+		tbl[i] = nil
+		if c and c.Connected then c:Disconnect() end
+	end
+end
+
+local function normalizeAnimId(id)
+	if not id then return nil end
+	local s = tostring(id)
+	return s:match("%d+") or s
+end
+
+local function hasChanceAttr(inst)
+	if not inst then return false end
+	for _, k in ipairs(CHANCE_ATTRS) do
+		local v = inst:GetAttribute(k)
+		if type(v) == "string" and v:lower():find("chance") then return true end
+	end
+	return false
+end
+
+local function isChanceSurvivor()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum and hum.Health > 0 and char:FindFirstChild("HumanoidRootPart")) then return false end
+
+	local pf = workspace:FindFirstChild("Players")
+	local sf, kf = pf and pf:FindFirstChild("Survivors"), pf and pf:FindFirstChild("Killers")
+	if kf and char:IsDescendantOf(kf) then return false end
+
+	local isSurv = (sf and char:IsDescendantOf(sf)) or (not sf and (
+		(LocalPlayer.Team and LocalPlayer.Team.Name:lower():find("survivor") ~= nil)
+		or tostring(LocalPlayer:GetAttribute("Role") or char:GetAttribute("Role") or ""):lower() == "survivor"
+	))
+	if not isSurv then return false end
+
+	if char.Name:lower():find("chance") or hasChanceAttr(char) or hasChanceAttr(LocalPlayer) then return true end
+
+	local pd = LocalPlayer:FindFirstChild("PlayerData")
+	local eq = pd and pd:FindFirstChild("Equipped")
+	local sv = eq and eq:FindFirstChild("Survivor")
+	if sv and sv:IsA("StringValue") and sv.Value:lower():find("chance") then return true end
+
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local ui = pg and pg:FindFirstChild("MainUI")
+	local ac = ui and ui:FindFirstChild("AbilityContainer")
+	if ac then
+		for _, c in ipairs(ac:GetChildren()) do
+			local n = c.Name:lower()
+			if n:find("oneshot") or n:find("coinflip") or n:find("hatfix") or n:find("reroll") then return true end
+		end
+	end
+
+	for _, box in ipairs({ char, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+		if box then
+			for _, it in ipairs(box:GetChildren()) do
+				local n = it.Name:lower()
+				if n:find("flintlock") or n:find("oneshot") or n:find("coinflip") then return true end
+			end
+		end
+	end
+	return false
+end
+
+local guiParent = (gethui and gethui()) or CoreGui
+local oldGui = guiParent:FindFirstChild("ShootModeUI")
+if oldGui then oldGui:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name, sg.ResetOnSpawn, sg.Enabled, sg.Parent = "ShootModeUI", false, false, guiParent
+
+local btn = Instance.new("TextButton")
+btn.Size, btn.Position = UDim2.fromOffset(128, 34), UDim2.new(0.5, -64, 0.08, 0)
+btn.BackgroundColor3, btn.TextColor3 = COL_BG_OFF, Color3.fromRGB(240, 240, 245)
+btn.Font, btn.TextSize, btn.Text = Enum.Font.GothamBold, 13, "Normal Mode"
+btn.Active, btn.Draggable, btn.Parent = true, true, sg
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius, corner.Parent = UDim.new(0, 8), btn
+
+local stroke = Instance.new("UIStroke")
+stroke.Color, stroke.Thickness, stroke.Parent = COL_ST_OFF, 1.5, btn
+
+conns[#conns + 1] = btn.MouseButton1Click:Connect(function()
+	env.Mode360 = not env.Mode360
+	btn.Text = env.Mode360 and "360 Mode" or "Normal Mode"
+	btn.BackgroundColor3 = env.Mode360 and COL_BG_ON or COL_BG_OFF
+	stroke.Color = env.Mode360 and COL_ST_ON or COL_ST_OFF
+end)
+
+local indFolder = Instance.new("Folder")
+indFolder.Name, indFolder.Parent = "__ChanceOneshotIndicator", workspace.CurrentCamera or workspace
+
+local function makePart(name, size, shape)
+	local p = Instance.new("Part")
+	p.Name, p.Size, p.Anchored = name, size, true
+	p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = false, false, false, false
+	p.Material, p.Transparency, p.Parent = Enum.Material.Neon, 1, indFolder
+	if shape then p.Shape = shape end
+	return p
+end
+
+local beamPart = makePart("ShotPath", Vector3.new(1.6, 0.12, 1))
+local endMarker = makePart("ShotEnd", Vector3.new(0.14, 3.6, 3.6), Enum.PartType.Cylinder)
+
+local function hideIndicator()
+	beamPart.Transparency, endMarker.Transparency = 1, 1
+end
+
+env.__ShootAimCleanup = function()
+	isSnapping, isActiveChance = false, false
+	clearConns(loopConns)
+	clearConns(conns)
+	if sg then sg:Destroy() end
+	if indFolder then indFolder:Destroy() end
+end
+
+local function scanConfigForAim(root)
+	if not root then return end
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("ModuleScript") and d.Name:find("Config") then
+			local ok, cfg = pcall(require, d)
+			if ok and type(cfg) == "table" and type(cfg.Animations) == "table" then
+				for k, v in pairs(cfg.Animations) do
+					local kl = tostring(k):lower()
+					if kl:find("aim") or kl:find("shoot") then
+						local norm = normalizeAnimId(v)
+						if norm then aimGunAnims[norm] = true end
+					end
+				end
+			end
+		elseif d:IsA("Animation") then
+			local n = d.Name:lower()
+			if n:find("aimgun") or (n:find("aim") and n:find("gun")) then
+				local norm = normalizeAnimId(d.AnimationId)
+				if norm then aimGunAnims[norm] = true end
+			end
+		end
+	end
+end
+
+pcall(function()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	if not assets then return end
+	local surv = assets:FindFirstChild("Survivors")
+	if surv then scanConfigForAim(surv:FindFirstChild("Chance")) end
+	local skins = assets:FindFirstChild("Skins")
+	if skins and skins:FindFirstChild("Survivors") then
+		scanConfigForAim(skins.Survivors:FindFirstChild("Chance"))
+	end
+end)
+
+local function getClosestKiller(hrp, maxRange)
+	local bestDist, tModel, tHrp, tHum = maxRange or 125, nil, nil, nil
+	local pf = workspace:FindFirstChild("Players")
+	local kf = pf and pf:FindFirstChild("Killers")
+
+	local function check(k)
+		if not (k and k:IsA("Model") and k ~= LocalPlayer.Character) then return end
+		local kHrp, kHum = k:FindFirstChild("HumanoidRootPart"), k:FindFirstChildOfClass("Humanoid")
+		if kHrp and (not kHum or kHum.Health > 0) then
+			local d = (kHrp.Position - hrp.Position).Magnitude
+			if d < bestDist then bestDist, tModel, tHrp, tHum = d, k, kHrp, kHum end
+		end
+	end
+
+	if kf then
+		for _, k in ipairs(kf:GetChildren()) do check(k) end
+	else
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character and (
+				(plr.Team and plr.Team.Name:lower():find("killer"))
+				or plr:GetAttribute("Role") == "Killer"
+				or plr.Character:GetAttribute("Role") == "Killer"
+			) then
+				check(plr.Character)
+			end
+		end
+	end
+	return tModel, tHrp, tHum
+end
+
+local function updatePrediction(hrp, tModel, tHrp, tHum, dt)
+	local tPos = tHrp.Position
+	local dist = (tPos - hrp.Position).Magnitude
+	if tracker.target ~= tModel then
+		tracker.target, tracker.vel, tracker.coherence, tracker.predPos = tModel, Vector3.zero, 1, tPos
+	end
+
+	local pVel = tHrp.AssemblyLinearVelocity
+	local flatPhys = Vector3.new(pVel.X, 0, pVel.Z)
+	local moveVel = tHum and Vector3.new(tHum.MoveDirection.X, 0, tHum.MoveDirection.Z) * tHum.WalkSpeed or Vector3.zero
+	local rawVel = (flatPhys.Magnitude > moveVel.Magnitude * 1.3) and flatPhys or (flatPhys * 0.6 + moveVel * 0.4)
+
+	if rawVel.Magnitude < 0.8 or (tHum and tHum.MoveDirection.Magnitude < 0.05) then
+		tracker.vel, tracker.coherence, tracker.predPos, tracker.valid = Vector3.zero, 1, tPos, true
+		return
+	end
+
+	if rawVel.Magnitude > 2 and tracker.vel.Magnitude > 2 then
+		local targetCoh = math.clamp((rawVel.Unit:Dot(tracker.vel.Unit) + 1) * 0.5, 0.2, 1)
+		tracker.coherence += (targetCoh - tracker.coherence) * math.clamp(dt * 15, 0, 1)
+	else
+		tracker.coherence = math.clamp(tracker.coherence + dt * 3, 0.3, 1)
+	end
+
+	tracker.vel = tracker.vel:Lerp(rawVel, math.clamp(dt * (tracker.coherence < 0.5 and 8 or 16), 0.08, 1))
+
+	local ok, ping = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	local strength = math.clamp(0.8 + ((ok and ping or 0.05) * 10), 0.8, 2.2)
+	local closeScale = dist <= 20 and math.clamp((dist - 1) / 19, 0, 1) or 1
+	local offset = tracker.vel:Lerp(rawVel, tracker.coherence * 0.4) * ((dist / 70) * strength * (0.5 + tracker.coherence * 0.5)) * closeScale
+	local maxOffset = math.clamp(dist * 0.4, 0.5, 16)
+	if offset.Magnitude > maxOffset then offset = offset.Unit * maxOffset end
+
+	tracker.predPos, tracker.valid = tPos + offset, true
+end
+
+local function applySnap(hrp, cam, pos, spinAngle)
+	local flat = Vector3.new(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
+	if flat.Magnitude <= 0.001 then return end
+
+	local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+	if hum and hum.AutoRotate then
+		hum.AutoRotate = false
+		task.delay(0.1, function()
+			if hum and hum.Parent then hum.AutoRotate = true end
+		end)
+	end
+
+	local targetCF = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+	if spinAngle and spinAngle > 0 then targetCF *= CFrame.Angles(0, spinAngle, 0) end
+	hrp.CFrame = targetCF
+
+	if env.ShootAimMethod == "HumanoidRoot Lock + Camera Lock" and cam then
+		cam.CFrame = CFrame.lookAt(cam.CFrame.Position, pos)
+	end
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType, rayParams.IgnoreWater, rayParams.RespectCanCollide = Enum.RaycastFilterType.Exclude, true, true
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function()
+	local now = os.clock()
+	if now - lastRoleCheck >= 0.25 then
+		lastRoleCheck = now
+		isActiveChance = isChanceSurvivor()
+		sg.Enabled = isActiveChance
+	end
+	if not (isActiveChance and env.OneshotIndicator) then return hideIndicator() end
+
+	local char = LocalPlayer.Character
+	local hrp, hum = char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then return hideIndicator() end
+
+	local range = env.OneshotRange or 90
+	local tModel, tHrp = getClosestKiller(hrp, range)
+	if not tHrp then return hideIndicator() end
+
+	local origin = hrp.Position
+	local aimPos = (isSnapping and tracker.valid) and tracker.predPos or tHrp.Position
+	local delta = Vector3.new(aimPos.X - origin.X, 0, aimPos.Z - origin.Z)
+	if delta.Magnitude < 0.05 then return hideIndicator() end
+
+	rayParams.FilterDescendantsInstances = { char, tModel, indFolder }
+	if workspace:Raycast(origin, Vector3.new(aimPos.X, tHrp.Position.Y, aimPos.Z) - origin, rayParams) then
+		return hideIndicator()
+	end
+
+	local cam = workspace.CurrentCamera
+	if cam and indFolder.Parent ~= cam then indFolder.Parent = cam end
+
+	local high = math.abs(tHrp.Position.Y - origin.Y) > (env.OneshotMaxHeightDiff or 4.0)
+	local col = high and COL_YELLOW or COL_GREEN
+	local dir, len = delta.Unit, math.max(math.min(delta.Magnitude, range), 0.2)
+	local startPos = Vector3.new(origin.X, origin.Y - 2.3, origin.Z)
+	local endPos = startPos + dir * len
+
+	beamPart.Size = Vector3.new(1.6, 0.12, len)
+	beamPart.CFrame = CFrame.lookAt(startPos + dir * (len * 0.5), endPos)
+	beamPart.Color, beamPart.Transparency = col, high and 0.45 or 0.38
+
+	endMarker.CFrame = CFrame.new(endPos) * ROT_Z90
+	endMarker.Color, endMarker.Transparency = col, high and 0.35 or 0.30
+end)
+
+local function triggerSnap(animTrack)
+	clearConns(loopConns)
+	tracker.target, tracker.vel, tracker.coherence, tracker.valid = nil, Vector3.zero, 1, false
+	isSnapping = true
+	local startTime, snapActive, spinAngle = os.clock(), false, 0
+
+	local function stop()
+		isSnapping = false
+		clearConns(loopConns)
+	end
+
+	loopConns[1] = RunService.Heartbeat:Connect(function(dt)
+		if not env.ShootAimHelper then return stop() end
+		local char = LocalPlayer.Character
+		local hrp, cam = char and char:FindFirstChild("HumanoidRootPart"), workspace.CurrentCamera
+		if not (hrp and cam) then return stop() end
+
+		local elapsed, delayT = os.clock() - startTime, env.SnapDelayTime
+		if elapsed > delayT + env.SnapHoldTime or (elapsed > delayT + 0.1 and not animTrack.IsPlaying) then return stop() end
+
+		local tModel, tHrp, tHum = getClosestKiller(hrp, 125)
+		if not tHrp then tracker.valid = false; return end
+
+		updatePrediction(hrp, tModel, tHrp, tHum, dt)
+		if env.Mode360 and elapsed < delayT then
+			spinAngle = math.clamp(elapsed / delayT, 0, 1) * (math.pi * 2)
+			applySnap(hrp, nil, tracker.predPos, spinAngle)
+		elseif elapsed >= delayT then
+			snapActive = true
+			if tracker.valid then applySnap(hrp, cam, tracker.predPos, 0) end
+		end
+	end)
+
+	loopConns[2] = RunService.RenderStepped:Connect(function()
+		if not tracker.valid then return end
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not hrp then return end
+		if snapActive then
+			applySnap(hrp, workspace.CurrentCamera, tracker.predPos, 0)
+		elseif env.Mode360 and spinAngle > 0 then
+			applySnap(hrp, nil, tracker.predPos, spinAngle)
+		end
+	end)
+end
+
+local animConn
+local function hookHum()
+	if animConn and animConn.Connected then animConn:Disconnect() end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator") or hum
+	if not animator then return end
+
+	isActiveChance = isChanceSurvivor()
+	sg.Enabled, lastRoleCheck = isActiveChance, os.clock()
+
+	animConn = animator.AnimationPlayed:Connect(function(track)
+		if not (env.ShootAimHelper and track.Animation) then return end
+		if not (isActiveChance or isChanceSurvivor()) then return end
+
+		local normId = normalizeAnimId(track.Animation.AnimationId)
+		if (normId and aimGunAnims[normId])
+			or track.Animation.Name:lower():find("aimgun")
+			or track.Name:lower():find("aimgun") then
+			triggerSnap(track)
+		end
+	end)
+	conns[#conns + 1] = animConn
+end
+
+hookHum()
+conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(1)
+	if env.ShootAimHelper then hookHum() end
+end)
+conns[#conns + 1] = LocalPlayer.CharacterRemoving:Connect(function()
+	isSnapping, isActiveChance, sg.Enabled = false, false, false
+	hideIndicator()
+	clearConns(loopConns)
+	if animConn and animConn.Connected then animConn:Disconnect() end
+end)
